@@ -1,5 +1,6 @@
 """Vérification unique pour GitHub Actions : alerte ntfy si une PS5 est en stock."""
 import os
+import re
 import urllib.request
 from playwright.sync_api import sync_playwright
 from ps5_stock import CIBLES, analyser
@@ -7,13 +8,26 @@ from ps5_stock import CIBLES, analyser
 TOPIC = os.environ.get("NTFY_TOPIC", "")
 
 
-def push(cible):
+def prix(texte):
+    # Prix complet PlayStation : "€649,99" (les mensualités Klarna sont "216,66 €")
+    m = re.search(r"€\s?(\d[\d\s.]*,\d{2})", texte)
+    if m:
+        return m.group(1).strip() + " EUR"
+    # Repli : prix déduit des mensualités ("3 paiements de 299,99 €")
+    m = re.search(r"(\d)\s+paiements?\s+de\s+(\d[\d\s.]*,\d{2})", texte)
+    if m:
+        v = float(m.group(2).replace(" ", "").replace("\u00a0", "").replace(".", "").replace(",", "."))
+        return f"environ {round(v * int(m.group(1)))} EUR"
+    return "prix non lu"
+
+
+def push(cible, p):
     if not TOPIC:
         print("NTFY_TOPIC absent : pas de notification")
         return
     req = urllib.request.Request(
-        f"https://ntfy.sh/{TOPIC}", data=cible["url"].encode(),
-        headers={"Title": f"PS5 DISPONIBLE : {cible['nom']}", "Priority": "urgent",
+        f"https://ntfy.sh/{TOPIC}", data=f"{cible['nom']} - {p}\nTouchez pour ouvrir la page et acheter.".encode(),
+        headers={"Title": f"PS5 DISPO : {cible['nom']}", "Priority": "urgent",
                  "Tags": "video_game", "Click": cible["url"]})
     urllib.request.urlopen(req, timeout=10)
 
@@ -28,12 +42,17 @@ with sync_playwright() as p:
     for c in CIBLES:
         try:
             page.goto(c["url"], wait_until="domcontentloaded", timeout=45000)
-            page.wait_for_timeout(4000)
-            res = analyser(page.inner_text("body"), c)
+            for essai in range(3):
+                page.wait_for_timeout(6000)  # laisse la page (et ses redirections JS) se charger
+                texte = page.inner_text("body")
+                res = analyser(texte, c)
+                if res in ("STOCK", "RUPTURE"):
+                    break
+            p = prix(texte)
         except Exception as e:
-            res = "ERREUR"
+            res, p = "ERREUR", ""
             print(c["nom"], str(e)[:100])
-        print(f"{c['nom']:<24} {res}", flush=True)
+        print(f"{c['nom']:<24} {res} {p}", flush=True)
         if res == "STOCK":
-            push(c)
+            push(c, p)
     b.close()
